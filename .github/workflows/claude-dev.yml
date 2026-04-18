@@ -1,0 +1,300 @@
+name: Claude Dev — Code on demand
+
+on:
+  issue_comment:
+    types: [created]
+  pull_request_review_comment:
+    types: [created]
+
+jobs:
+  claude-code:
+    name: Claude Code
+    runs-on: ubuntu-latest
+
+    if: |
+      (github.event.comment.user.login == github.repository_owner) &&
+      (
+        startsWith(github.event.comment.body, '@claude') ||
+        startsWith(github.event.comment.body, '@Claude')
+      )
+
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+
+    steps:
+      # ─── Setup ──────────────────────────────────────────────────────────────
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
+
+      # ─── Extraction du contexte ─────────────────────────────────────────────
+      - name: Extract instruction and issue number
+        id: instruction
+        run: |
+          COMMENT="${{ github.event.comment.body }}"
+          INSTRUCTION=$(echo "$COMMENT" | sed 's/@[Cc]laude[[:space:]]*//')
+
+          # Fonctionne sur issue comment ET pull_request_review_comment
+          ISSUE_NUMBER="${{ github.event.issue.number }}"
+          if [ -z "$ISSUE_NUMBER" ]; then
+            ISSUE_NUMBER="${{ github.event.pull_request.number }}"
+          fi
+
+          echo "instruction=$INSTRUCTION" >> $GITHUB_OUTPUT
+          echo "issue_number=$ISSUE_NUMBER" >> $GITHUB_OUTPUT
+
+      - name: Get codebase structure
+        id: context
+        run: |
+          STRUCTURE=$(find . -type f -name "*.ts" \
+            -not -path "*/node_modules/*" \
+            -not -path "*/.git/*" \
+            -not -path "*/dist/*" \
+            -not -path "*/coverage/*" \
+            | sort | head -60 | tr '\n' '|')
+          echo "structure=$STRUCTURE" >> $GITHUB_OUTPUT
+
+      - name: Get issue body
+        id: issue
+        run: |
+          ISSUE_BODY=$(curl -s \
+            -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" \
+            -H "Accept: application/vnd.github.v3+json" \
+            "https://api.github.com/repos/${{ github.repository }}/issues/${{ steps.instruction.outputs.issue_number }}" \
+            | node -e "
+              let d = '';
+              process.stdin.on('data', c => d += c);
+              process.stdin.on('end', () => {
+                try {
+                  const parsed = JSON.parse(d);
+                  console.log(parsed.body || 'Pas de description');
+                } catch(e) {
+                  console.log('Pas de description');
+                }
+              });
+            ")
+          echo "body<<EOF" >> $GITHUB_OUTPUT
+          echo "$ISSUE_BODY" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+
+      # ─── Génération du code par Claude ─────────────────────────────────────
+      - name: Call Claude API
+        id: claude
+        run: |
+          node << 'NODE_EOF'
+          const fs  = require('fs');
+
+          const instruction = process.env.INSTRUCTION;
+          const issueBody   = process.env.ISSUE_BODY;
+          const structure   = process.env.STRUCTURE;
+          const apiKey      = process.env.ANTHROPIC_API_KEY;
+
+          const prompt = [
+            'Tu es un développeur senior expert Node.js/TypeScript/Express/Prisma et React Native/Expo.',
+            '',
+            'Projet SplitPal — app gestion de dépenses de groupe.',
+            'Stack backend : Node.js + Express + TypeScript + Prisma + PostgreSQL',
+            'Stack mobile  : React Native + Expo + TypeScript + NativeWind + Zustand',
+            '',
+            'Conventions backend :',
+            '- Structure : src/modules/{module}/{module}.router.ts + .service.ts + .controller.ts',
+            '- Validation : Zod sur tous les inputs',
+            '- Erreurs : classes NotFoundError, UnauthorizedError, ValidationError',
+            '- Réponses : { success: true, data } ou { success: false, error }',
+            '- Tests : Jest + Supertest, fichiers *.test.ts à côté des sources',
+            '',
+            'Conventions mobile :',
+            '- Écrans : app/(tabs)/{screen}.tsx',
+            '- State global : Zustand',
+            '- Data fetching : React Query',
+            '- Styles : NativeWind (classes Tailwind)',
+            '',
+            'Fichiers du projet :',
+            structure.split('|').filter(Boolean).join('\n'),
+            '',
+            'Ticket / contexte :',
+            issueBody,
+            '',
+            'Instruction : ' + instruction,
+            '',
+            'Génère le code nécessaire. Pour chaque fichier :',
+            '- Commence par : // FILE: chemin/complet/du/fichier.ts',
+            '- Écris le code complet du fichier',
+            '- Termine par : // END_FILE',
+            '',
+            'Règles :',
+            '- TypeScript strict, zéro "any"',
+            '- Code complet, pas de placeholder ni TODO',
+            '- Gestion d\'erreurs sur chaque fonction async',
+            '- Inclus les tests Jest si le ticket le mentionne',
+          ].join('\n');
+
+          const reqBody = JSON.stringify({
+            model: 'claude-sonnet-4-20250514',
+            max_tokens: 8192,
+            messages: [{ role: 'user', content: prompt }]
+          });
+
+          fetch('https://api.anthropic.com/v1/messages', {
+            method: 'POST',
+            headers: {
+              'x-api-key': apiKey,
+              'anthropic-version': '2023-06-01',
+              'Content-Type': 'application/json'
+            },
+            body: reqBody
+          })
+          .then(r => r.json())
+          .then(data => {
+            if (data.error) {
+              console.error('Erreur Claude:', data.error.message);
+              process.exit(1);
+            }
+            const code = data.content?.[0]?.text || '';
+            fs.writeFileSync('/tmp/claude_output.txt', code);
+            console.log('OK —', code.length, 'caractères générés');
+          })
+          .catch(e => {
+            console.error('Erreur fetch:', e.message);
+            process.exit(1);
+          });
+          NODE_EOF
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          INSTRUCTION: ${{ steps.instruction.outputs.instruction }}
+          ISSUE_BODY: ${{ steps.issue.outputs.body }}
+          STRUCTURE: ${{ steps.context.outputs.structure }}
+
+      # ─── Écriture des fichiers générés ──────────────────────────────────────
+      - name: Write generated files
+        run: |
+          node << 'NODE_EOF'
+          const fs   = require('fs');
+          const path = require('path');
+
+          const raw   = fs.readFileSync('/tmp/claude_output.txt', 'utf8');
+          const regex = /\/\/ FILE: (.+?)\n([\s\S]*?)\/\/ END_FILE/g;
+
+          let match;
+          let count = 0;
+
+          while ((match = regex.exec(raw)) !== null) {
+            const filePath = match[1].trim();
+            const content  = match[2].trim();
+            const dir      = path.dirname(filePath);
+
+            if (!fs.existsSync(dir)) {
+              fs.mkdirSync(dir, { recursive: true });
+            }
+
+            fs.writeFileSync(filePath, content + '\n');
+            console.log('Écrit :', filePath);
+            count++;
+          }
+
+          if (count === 0) {
+            console.error('Aucun fichier détecté. Output Claude :');
+            console.error(raw.slice(0, 800));
+            process.exit(1);
+          }
+
+          console.log('Total :', count, 'fichier(s) écrits');
+          NODE_EOF
+
+      # ─── Commit & Push ──────────────────────────────────────────────────────
+      - name: Commit and push
+        id: commit
+        run: |
+          git config user.name  "Claude Bot"
+          git config user.email "claude-bot@splitpal.app"
+
+          ISSUE_NUMBER="${{ steps.instruction.outputs.issue_number }}"
+          BRANCH="claude/issue-${ISSUE_NUMBER}"
+
+          # Crée ou récupère la branche distante
+          if git ls-remote --exit-code --heads origin "$BRANCH" > /dev/null 2>&1; then
+            git fetch origin "$BRANCH"
+            git checkout "$BRANCH"
+          else
+            git checkout -b "$BRANCH"
+          fi
+
+          git add -A
+
+          if git diff --staged --quiet; then
+            echo "Aucun changement à committer"
+          else
+            git commit -m "feat: Claude implements #${ISSUE_NUMBER}
+
+          Co-authored-by: Claude <claude@anthropic.com>"
+            git push origin "$BRANCH" --force-with-lease
+          fi
+
+          echo "branch=$BRANCH" >> $GITHUB_OUTPUT
+
+      # ─── Création / mise à jour de la PR ────────────────────────────────────
+      - name: Create or update PR
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const branch      = "${{ steps.commit.outputs.branch }}";
+            const issueNumber = parseInt("${{ steps.instruction.outputs.issue_number }}");
+            const instruction = "${{ steps.instruction.outputs.instruction }}";
+
+            const prTitle = `feat: Claude implements #${issueNumber}`;
+            const prBody  = [
+              `## Implémenté par Claude`,
+              ``,
+              `**Instruction :** ${instruction}`,
+              `**Issue :** #${issueNumber}`,
+              ``,
+              `---`,
+              `> Généré automatiquement — merci de reviewer avant de merger.`,
+            ].join('\n');
+
+            const { data: existing } = await github.rest.pulls.list({
+              owner: context.repo.owner,
+              repo:  context.repo.repo,
+              head:  `${context.repo.owner}:${branch}`,
+              state: 'open',
+            });
+
+            let prUrl;
+
+            if (existing.length === 0) {
+              const { data: pr } = await github.rest.pulls.create({
+                owner: context.repo.owner,
+                repo:  context.repo.repo,
+                title: prTitle,
+                body:  prBody,
+                head:  branch,
+                base:  'main',
+              });
+              prUrl = pr.html_url;
+            } else {
+              prUrl = existing[0].html_url;
+            }
+
+            await github.rest.issues.createComment({
+              owner:        context.repo.owner,
+              repo:         context.repo.repo,
+              issue_number: issueNumber,
+              body:         `PR ${existing.length === 0 ? 'créée' : 'mise à jour'} : ${prUrl}`,
+            });

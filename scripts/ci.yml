@@ -1,0 +1,201 @@
+name: CI + Claude Review
+
+on:
+  push:
+    branches:
+      - 'feature/**'
+      - 'fix/**'
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  # ─── 1. Tests classiques ──────────────────────────────────────────────────
+  tests:
+    name: Lint + Tests
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_USER: splitpal
+          POSTGRES_PASSWORD: splitpal
+          POSTGRES_DB: splitpal_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint + Typecheck
+        run: |
+          npm run lint
+          npm run typecheck
+
+      - name: Run migrations (test DB)
+        run: npx prisma migrate deploy
+        env:
+          DATABASE_URL: postgresql://splitpal:splitpal@localhost:5432/splitpal_test
+
+      - name: Run tests
+        run: npm test -- --coverage --forceExit
+        env:
+          DATABASE_URL: postgresql://splitpal:splitpal@localhost:5432/splitpal_test
+          JWT_SECRET: test-secret-ci
+          NODE_ENV: test
+
+      - name: Upload coverage
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: coverage/
+
+  # ─── 2. Claude Code Review ───────────────────────────────────────────────
+  claude-review:
+    name: Claude Code Review
+    runs-on: ubuntu-latest
+    needs: tests
+    if: github.event_name == 'pull_request'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Get PR diff
+        id: diff
+        run: |
+          git fetch origin main
+          DIFF=$(git diff origin/main...HEAD -- '*.ts' '*.tsx' | head -c 12000)
+          echo "diff<<EOF" >> $GITHUB_OUTPUT
+          echo "$DIFF" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+
+      - name: Get PR info
+        id: pr
+        run: |
+          echo "title=${{ github.event.pull_request.title }}" >> $GITHUB_OUTPUT
+          echo "body=${{ github.event.pull_request.body }}" >> $GITHUB_OUTPUT
+
+      - name: Claude — Code Review
+        id: claude
+        run: |
+          RESPONSE=$(curl -s https://api.anthropic.com/v1/messages \
+            -H "x-api-key: ${{ secrets.ANTHROPIC_API_KEY }}" \
+            -H "anthropic-version: 2023-06-01" \
+            -H "Content-Type: application/json" \
+            -d '{
+              "model": "claude-sonnet-4-20250514",
+              "max_tokens": 2048,
+              "messages": [{
+                "role": "user",
+                "content": "Tu es un expert code reviewer senior sur un projet Node.js/TypeScript/Prisma/Express.\n\nPR : ${{ steps.pr.outputs.title }}\nDescription : ${{ steps.pr.outputs.body }}\n\nDiff :\n${{ steps.diff.outputs.diff }}\n\nFais une code review professionnelle en français. Structure ta réponse ainsi :\n\n## Résumé\nCe que fait ce code en 2-3 phrases.\n\n## Points positifs\nCe qui est bien fait.\n\n## Points à améliorer\nProblèmes potentiels, bugs, sécurité, perfs. Donne des exemples de correction.\n\n## Verdict\n✅ Approuvé / ⚠️ Approuvé avec remarques / ❌ Changements requis\n\nSois direct et concret."
+              }]
+            }')
+          REVIEW=$(echo $RESPONSE | node -e "
+            let d='';
+            process.stdin.on('data',c=>d+=c);
+            process.stdin.on('end',()=>{
+              const r=JSON.parse(d);
+              console.log(r.content[0].text);
+            });
+          ")
+          echo "review<<EOF" >> $GITHUB_OUTPUT
+          echo "$REVIEW" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+
+      - name: Post review comment on PR
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const review = `## Claude Code Review\n\n${{ steps.claude.outputs.review }}`;
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: review
+            });
+
+  # ─── 3. Update Jira ───────────────────────────────────────────────────────
+  update-jira:
+    name: Update Jira status
+    runs-on: ubuntu-latest
+    needs: tests
+    if: github.event_name == 'pull_request'
+
+    steps:
+      - name: Extract ticket ID from branch
+        id: ticket
+        run: |
+          BRANCH="${{ github.head_ref }}"
+          TICKET=$(echo $BRANCH | grep -oP 'SPLIT-\d+' || echo "")
+          echo "id=$TICKET" >> $GITHUB_OUTPUT
+
+      - name: Move Jira ticket to In Review
+        if: steps.ticket.outputs.id != ''
+        run: |
+          # Récupère les transitions disponibles
+          TRANSITIONS=$(curl -s \
+            -u "${{ secrets.JIRA_EMAIL }}:${{ secrets.JIRA_TOKEN }}" \
+            "https://splitpal.atlassian.net/rest/api/3/issue/${{ steps.ticket.outputs.id }}/transitions")
+
+          # Trouve l'ID de la transition "In Review" ou "In Progress"
+          TRANSITION_ID=$(echo $TRANSITIONS | node -e "
+            let d='';
+            process.stdin.on('data',c=>d+=c);
+            process.stdin.on('end',()=>{
+              const t=JSON.parse(d).transitions;
+              const tr=t.find(x=>x.name.toLowerCase().includes('review')||x.name.toLowerCase().includes('progress'));
+              console.log(tr?tr.id:'');
+            });
+          ")
+
+          if [ -n "$TRANSITION_ID" ]; then
+            curl -s -X POST \
+              -u "${{ secrets.JIRA_EMAIL }}:${{ secrets.JIRA_TOKEN }}" \
+              -H "Content-Type: application/json" \
+              "https://splitpal.atlassian.net/rest/api/3/issue/${{ steps.ticket.outputs.id }}/transitions" \
+              -d "{\"transition\":{\"id\":\"$TRANSITION_ID\"}}"
+            echo "Ticket ${{ steps.ticket.outputs.id }} mis à jour"
+          fi
+
+  # ─── 4. Deploy staging ────────────────────────────────────────────────────
+  deploy-staging:
+    name: Deploy to staging
+    runs-on: ubuntu-latest
+    needs: tests
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Deploy to Railway
+        run: |
+          curl -X POST "${{ secrets.RAILWAY_DEPLOY_HOOK }}"
+        # Configure ton deploy hook dans Railway dashboard
+
+      - name: Mark Jira tickets as Done
+        run: |
+          # Récupère les commits depuis le dernier déploiement
+          # et met à jour les tickets mentionnés
+          echo "Déploiement staging effectué"
